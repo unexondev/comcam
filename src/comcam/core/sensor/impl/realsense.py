@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from comcam.core.sensor.sensor import *
 from comcam.core.sensor.exceptions import *
@@ -52,8 +52,12 @@ class RSSensor(Sensor):
         # store the pyrealsense2 sensor instance
         self._sensor = sensor
 
-        # create profile map
+        # create profile maps
         self._profile_map : dict[rs2_stream_profile, StreamProfile] = {}
+        self._rs_profiles : list[rs2_stream_profile] = []
+        # Lock-free snapshot read by librealsense USB callback thread to avoid
+        # ABBA deadlock with `self._sensor.stop()` (which waits for callbacks).
+        self._active_streams : dict[int, tuple[StreamProfile, object]] = {}
 
 
     def __hash__(self):
@@ -77,7 +81,7 @@ class RSSensor(Sensor):
 
             converters = None
             try:
-                converters = RSFormatter.get_converters(rs_profile_supported)
+                converters = RSFormatter.get_converters(rs_profile_supported.format())
             except RuntimeError:
                 continue
 
@@ -131,7 +135,7 @@ class RSSensor(Sensor):
             if self._state != SensorState.STREAMING:
                 # for Realsense API, sensor must be
                 # streaming to check its health, if not;
-                # just return `True`.`
+                # just return `True`.
                 return True
 
             # TODO: do we need another abstraction here?
@@ -161,8 +165,6 @@ class RSSensor(Sensor):
 
     def _open(self):
 
-        state = self._state
-
         # check if sensor is configured
         self._sanity_check_open()
 
@@ -170,16 +172,16 @@ class RSSensor(Sensor):
         self._sanity_check_operational()
 
         # check if already open
-        if state != SensorState.CLOSED:
+        if self._state != SensorState.CLOSED:
             raise SensorStateError(
-                "Sensor cannot be opened in its current state: %r" % state
+                "Sensor cannot be opened in its current state: %r" % self._state
                 )
 
         # prepare to open
         self._prepare_open()
 
         # get realsense stream profiles
-        profiles_rs = list(self._profile_map.keys())
+        profiles_rs = list(self._rs_profiles)
         if not profiles_rs:
             # fake (empty) stream can occur,
             # we don't want that
@@ -196,28 +198,29 @@ class RSSensor(Sensor):
             self._fail()
             raise SensorOpenError(
                 "Failed to open RealSense sensor."
-                ) from err 
+                ) from err
 
 
     def _close(self, stop_before):
 
-        state = self._state
-
         # check if sensor is operational
         self._sanity_check_operational()
 
-        if stop_before and state == SensorState.STREAMING:
+        if stop_before and self._state == SensorState.STREAMING:
             # stop the sensor first
             self._stop()
 
-        if state != SensorState.OPENED:
+        if self._state != SensorState.OPENED:
             raise SensorStateError(
-                "Sensor cannot be closed in its current state: %r" % state
+                "Sensor cannot be closed in its current state: %r" % self._state
                 )
 
         # close the sensor now
         try:
             self._sensor.close()
+            self._profile_map.clear()
+            self._rs_profiles.clear()
+            self._active_streams = {}
             super().close()
 
         except RuntimeError as err:
@@ -229,18 +232,16 @@ class RSSensor(Sensor):
 
     def _start(self, open_before):
 
-        state = self._state
-
         # check if sensor is operational
         self._sanity_check_operational()
 
-        if open_before and state == SensorState.CLOSED:
+        if open_before and self._state == SensorState.CLOSED:
             # open the sensor first
             self._open()
 
-        if state != SensorState.OPENED:
+        if self._state != SensorState.OPENED:
             raise SensorStateError(
-                "Sensor cannot be started in its current state: %r" % state
+                "Sensor cannot be started in its current state: %r" % self._state
                 )
 
         # start the sensor now
@@ -259,30 +260,32 @@ class RSSensor(Sensor):
 
     def _stop(self):
 
-        state = self._state
-
         # check if sensor is operational
         self._sanity_check_operational()
 
-        # check if already open
-        if state != SensorState.STREAMING:
+        # check if streaming
+        if self._state != SensorState.STREAMING:
             raise SensorStateError(
-                "Sensor cannot be stopped in its current state: %r" % state
+                "Sensor cannot be stopped in its current state: %r" % self._state
                 )
 
         # stop the sensor
         try:
             self._sensor.stop()
-            super().open()
+            super().stop()
 
         except RuntimeError as err:
             self._fail()
             raise SensorStopError(
                 "Failed to stop RealSense sensor."
-                ) from err 
+                ) from err
 
 
     def _prepare_open(self):
+
+        self._profile_map.clear()
+        self._rs_profiles.clear()
+        active_streams : dict[int, tuple[StreamProfile, object]] = {}
 
         profile_pairs_supported = self._supported_stream_profiles_pair()
 
@@ -293,6 +296,12 @@ class RSSensor(Sensor):
                 if profile_requested == profile_supported:
 
                     self._profile_map[rs_profile_supported] = profile_requested
+                    self._rs_profiles.append(rs_profile_supported)
+                    stream = self._conf.get_stream(profile_requested)
+                    active_streams[rs_profile_supported.unique_id()] = (
+                        profile_requested,
+                        stream,
+                    )
 
                     break
 
@@ -301,24 +310,31 @@ class RSSensor(Sensor):
                     "Stream profile %r not supported by sensor." % profile_requested
                     )
 
+        self._active_streams = active_streams
+
 
     def _produce_stream_data(self, frame : rs2_frame):
 
-        with self._lock:
+        # Read lock-free snapshot so librealsense's callback thread never deadlocks
+        # against `_stop()` holding `self._lock` while waiting for `_sensor.stop()`.
+        entry = self._active_streams.get(frame.profile.unique_id())
+        if entry is None:
+            return
 
-            stream_profile = self._profile_map[frame.profile]
+        stream_profile, stream = entry
+        data = frame.get_data()
 
-            stream = self._conf.get_stream(stream_profile)
+        # Copy native frame buffer before returning so librealsense cannot reuse
+        # the underlying memory while downstream consumers encode or process it.
+        arr = numpy.asanyarray(data).copy()
 
-            data = frame.get_data() # get data
-
-            stream.put(
-                RSFormatter.convert_to(
-                    numpy.asanyarray(data), # convert to numpy array first
-                    frame.profile.format(),
-                    stream_profile.format
-                    )
-                ) # put data to stream
+        stream.put(
+            RSFormatter.convert_to(
+                arr,
+                frame.profile.format(),
+                stream_profile.format
+                )
+            )
 
 
     def _supported_stream_profiles_pair(self) -> list[tuple[rs2_stream_profile, StreamProfile]]:
@@ -329,7 +345,7 @@ class RSSensor(Sensor):
 
             converters = None
             try:
-                converters = RSFormatter.get_converters(rs_profile_supported)
+                converters = RSFormatter.get_converters(rs_profile_supported.format())
             except RuntimeError:
                 continue
 
