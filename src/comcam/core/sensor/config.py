@@ -40,7 +40,7 @@ class SensorConfig(PublicConfigMixin):
 
     def use(self, stream_profile : StreamProfile, stream : Stream = None) -> None:
 
-        for vsp_other in self:
+        for vsp_other in self.profiles_iter():
 
             if stream_profile.get_frame() == vsp_other.get_frame():
                 # duplicate frame (differing by frame rate and format)

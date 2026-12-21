@@ -36,7 +36,7 @@ def sensor_with_multiple_profiles(context : rs2_context):
             if not RSFormatter.convertible(prf_sensor.format()):
                 continue
 
-            cvts = RSFormatter.get_converters(prf_sensor)
+            cvts = RSFormatter.get_converters(prf_sensor.format())
 
             fmt_to, converter = next(iter(cvts))
 
